@@ -1,0 +1,653 @@
+local Players = game:GetService("Players")
+local DataStoreService = game:GetService("DataStoreService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local RunService = game:GetService("RunService")
+local Debris = game:GetService("Debris")
+
+local playerDataStore = DataStoreService:GetDataStore("BloxFruit_SingleScript_v1")
+
+-- Tạo hoặc lấy RemoteEvent
+local function getOrCreateRemote(name)
+	local ev = ReplicatedStorage:FindFirstChild(name)
+	if not ev then
+		ev = Instance.new("RemoteEvent")
+		ev.Name = name
+		ev.Parent = ReplicatedStorage
+	end
+	return ev
+end
+
+local skillEvent = getOrCreateRemote("FruitSkillEvent")
+local addStatEvent = getOrCreateRemote("AddStatPointEvent")
+local toggleFarmEvent = getOrCreateRemote("ToggleAutoFarmEvent")
+
+-- Tạo thư mục Enemies trong Workspace
+local enemiesFolder = workspace:FindFirstChild("Enemies")
+if not enemiesFolder then
+	enemiesFolder = Instance.new("Folder")
+	enemiesFolder.Name = "Enemies"
+	enemiesFolder.Parent = workspace
+end
+
+-- Hàm tạo quái mẫu nếu Enemies đang trống
+local function spawnSampleEnemies()
+	if #enemiesFolder:GetChildren() > 0 then return end
+	for i = 1, 3 do
+		local model = Instance.new("Model")
+		model.Name = "Bandit_" .. i
+
+		local hrp = Instance.new("Part")
+		hrp.Name = "HumanoidRootPart"
+		hrp.Size = Vector3.new(2, 2, 1)
+		hrp.Position = Vector3.new(i * 10, 5, -20)
+		hrp.Anchored = false
+		hrp.Parent = model
+
+		local torso = Instance.new("Part")
+		torso.Name = "Torso"
+		torso.Size = Vector3.new(2, 2, 1)
+		torso.Color = Color3.fromRGB(160, 45, 45)
+		torso.Position = hrp.Position
+		torso.Parent = model
+
+		local head = Instance.new("Part")
+		head.Name = "Head"
+		head.Shape = Enum.PartType.Ball
+		head.Size = Vector3.new(1.5, 1.5, 1.5)
+		head.Color = Color3.fromRGB(245, 200, 160)
+		head.Position = hrp.Position + Vector3.new(0, 1.8, 0)
+		head.Parent = model
+
+		local weld1 = Instance.new("WeldConstraint")
+		weld1.Part0 = hrp
+		weld1.Part1 = torso
+		weld1.Parent = hrp
+
+		local weld2 = Instance.new("WeldConstraint")
+		weld2.Part0 = hrp
+		weld2.Part1 = head
+		weld2.Parent = hrp
+
+		local hum = Instance.new("Humanoid")
+		hum.MaxHealth = 100
+		hum.Health = 100
+		hum.Parent = model
+
+		local expVal = Instance.new("IntValue")
+		expVal.Name = "RewardExp"
+		expVal.Value = 50
+		expVal.Parent = model
+
+		local beliVal = Instance.new("IntValue")
+		beliVal.Name = "RewardBeli"
+		beliVal.Value = 100
+		beliVal.Parent = model
+
+		model.PrimaryPart = hrp
+		model.Parent = enemiesFolder
+	end
+end
+
+-- Hàm tạo Tool MagmaFruit tự động (gồm cả LocalScript điều khiển bên trong)
+local function createMagmaFruitTool()
+	local tool = Instance.new("Tool")
+	tool.Name = "MagmaFruit"
+	tool.RequiresHandle = true
+
+	local handle = Instance.new("Part")
+	handle.Name = "Handle"
+	handle.Shape = Enum.PartType.Ball
+	handle.Size = Vector3.new(2.2, 2.2, 2.2)
+	handle.Color = Color3.fromRGB(255, 75, 0)
+	handle.Material = Enum.Material.Neon
+	handle.Parent = tool
+
+	local clientCode = Instance.new("LocalScript")
+	clientCode.Name = "FruitClient"
+	clientCode.Source = [[
+local Tool = script.Parent
+local Players = game:GetService("Players")
+local UserInputService = game:GetService("UserInputService")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local skillEvent = ReplicatedStorage:WaitForChild("FruitSkillEvent")
+local statsFolder = player:WaitForChild("PlayerStats")
+local masteryVal = statsFolder:WaitForChild("Mastery")
+
+local eaten = false
+local cooldowns = {
+	[Enum.KeyCode.Z] = { Name = "MagmaFist", Req = 1, Cd = 3, Busy = false },
+	[Enum.KeyCode.X] = { Name = "MagmaFloor", Req = 20, Cd = 6, Busy = false },
+	[Enum.KeyCode.C] = { Name = "MeteorShower", Req = 50, Cd = 10, Busy = false }
+}
+
+Tool.Activated:Connect(function()
+	if eaten then return end
+	eaten = true
+	if Tool:FindFirstChild("Handle") then
+		Tool.Handle.Transparency = 1
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+	if gameProcessed or not eaten then return end
+	local sk = cooldowns[input.KeyCode]
+	if not sk or sk.Busy then return end
+	if masteryVal.Value < sk.Req then return end
+
+	sk.Busy = true
+	local mouse = player:GetMouse()
+	local pos = mouse.Hit and mouse.Hit.Position or Vector3.zero
+	skillEvent:FireServer(sk.Name, pos)
+	task.wait(sk.Cd)
+	sk.Busy = false
+end)
+]]
+	clientCode.Parent = tool
+	return tool
+end
+
+-- Hàm bơm GUI (HUD, Auto Farm, Stats) cho từng người chơi
+local function attachPlayerGui(player)
+	local playerGui = player:WaitForChild("PlayerGui")
+	if playerGui:FindFirstChild("BloxFruitAllInOneGui") then return end
+
+	local guiClient = Instance.new("LocalScript")
+	guiClient.Name = "BloxFruitAllInOneGui"
+	guiClient.Source = [[
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local addStatEvent = ReplicatedStorage:WaitForChild("AddStatPointEvent")
+local toggleFarmEvent = ReplicatedStorage:WaitForChild("ToggleAutoFarmEvent")
+
+local leaderstats = player:WaitForChild("leaderstats")
+local statsFolder = player:WaitForChild("PlayerStats")
+
+local levelVal = leaderstats:WaitForChild("Level")
+local beliVal = leaderstats:WaitForChild("Beli")
+local masteryVal = statsFolder:WaitForChild("Mastery")
+local statPointsVal = statsFolder:WaitForChild("StatPoints")
+local meleeVal = statsFolder:WaitForChild("Melee")
+local defenseVal = statsFolder:WaitForChild("Defense")
+local fruitVal = statsFolder:WaitForChild("BloxFruit")
+
+local screenGui = Instance.new("ScreenGui")
+screenGui.Name = "BloxFruitMainScreen"
+screenGui.ResetOnSpawn = false
+screenGui.Parent = playerGui
+
+-- HUD chỉ số
+local hud = Instance.new("TextLabel")
+hud.Size = UDim2.new(0, 220, 0, 82)
+hud.Position = UDim2.new(0, 20, 1, -102)
+hud.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+hud.BackgroundTransparency = 0.2
+hud.TextColor3 = Color3.new(1, 1, 1)
+hud.TextXAlignment = Enum.TextXAlignment.Left
+hud.Font = Enum.Font.GothamBold
+hud.TextSize = 14
+hud.Parent = screenGui
+
+local function refreshHud()
+	hud.Text = string.format(
+		"  Level: %d\n  Beli: $%d\n  Mastery: %d",
+		levelVal.Value, beliVal.Value, masteryVal.Value
+	)
+end
+levelVal.Changed:Connect(refreshHud)
+beliVal.Changed:Connect(refreshHud)
+masteryVal.Changed:Connect(refreshHud)
+refreshHud()
+
+-- Nút Auto Farm
+local farmBtn = Instance.new("TextButton")
+farmBtn.Size = UDim2.new(0, 150, 0, 36)
+farmBtn.Position = UDim2.new(0, 20, 0.5, -175)
+farmBtn.BackgroundColor3 = Color3.fromRGB(200, 55, 55)
+farmBtn.TextColor3 = Color3.new(1, 1, 1)
+farmBtn.Font = Enum.Font.GothamBold
+farmBtn.TextSize = 14
+farmBtn.Text = "Auto Farm: TẮT"
+farmBtn.Parent = screenGui
+
+local farming = false
+farmBtn.MouseButton1Click:Connect(function()
+	farming = not farming
+	farmBtn.Text = farming and "Auto Farm: BẬT" or "Auto Farm: TẮT"
+	farmBtn.BackgroundColor3 = farming and Color3.fromRGB(45, 190, 85) or Color3.fromRGB(200, 55, 55)
+	toggleFarmEvent:FireServer(farming)
+end)
+
+-- Bảng Stats
+local toggleStatsBtn = Instance.new("TextButton")
+toggleStatsBtn.Size = UDim2.new(0, 110, 0, 34)
+toggleStatsBtn.Position = UDim2.new(0, 20, 0.5, -130)
+toggleStatsBtn.BackgroundColor3 = Color3.fromRGB(35, 39, 48)
+toggleStatsBtn.TextColor3 = Color3.fromRGB(255, 215, 90)
+toggleStatsBtn.Font = Enum.Font.GothamBold
+toggleStatsBtn.TextSize = 14
+toggleStatsBtn.Text = "Stats"
+toggleStatsBtn.Parent = screenGui
+
+local panel = Instance.new("Frame")
+panel.Size = UDim2.new(0, 290, 0, 210)
+panel.Position = UDim2.new(0, 140, 0.5, -130)
+panel.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+panel.Visible = true
+panel.Parent = screenGui
+
+local ptsLbl = Instance.new("TextLabel")
+ptsLbl.Size = UDim2.new(1, -16, 0, 26)
+ptsLbl.Position = UDim2.new(0, 8, 0, 8)
+ptsLbl.BackgroundTransparency = 1
+ptsLbl.TextXAlignment = Enum.TextXAlignment.Left
+ptsLbl.Font = Enum.Font.GothamBold
+ptsLbl.TextSize = 14
+ptsLbl.TextColor3 = Color3.fromRGB(115, 235, 145)
+ptsLbl.Parent = panel
+
+local function makeStatRow(idx, label, obj, keyName)
+	local row = Instance.new("Frame")
+	row.Size = UDim2.new(1, -16, 0, 42)
+	row.Position = UDim2.new(0, 8, 0, 42 + idx * 50)
+	row.BackgroundColor3 = Color3.fromRGB(32, 35, 44)
+	row.Parent = panel
+
+	local txt = Instance.new("TextLabel")
+	txt.Size = UDim2.new(0.65, 0, 1, 0)
+	txt.Position = UDim2.new(0, 8, 0, 0)
+	txt.BackgroundTransparency = 1
+	txt.TextXAlignment = Enum.TextXAlignment.Left
+	txt.Font = Enum.Font.GothamBold
+	txt.TextSize = 13
+	txt.TextColor3 = Color3.new(1, 1, 1)
+	txt.Parent = row
+
+	local btn1 = Instance.new("TextButton")
+	btn1.Size = UDim2.new(0, 38, 0, 28)
+	btn1.Position = UDim2.new(1, -86, 0.5, -14)
+	btn1.BackgroundColor3 = Color3.fromRGB(52, 120, 235)
+	btn1.TextColor3 = Color3.new(1, 1, 1)
+	btn1.Font = Enum.Font.GothamBold
+	btn1.TextSize = 13
+	btn1.Text = "+1"
+	btn1.Parent = row
+
+	local btn5 = Instance.new("TextButton")
+	btn5.Size = UDim2.new(0, 38, 0, 28)
+	btn5.Position = UDim2.new(1, -44, 0.5, -14)
+	btn5.BackgroundColor3 = Color3.fromRGB(85, 70, 215)
+	btn5.TextColor3 = Color3.new(1, 1, 1)
+	btn5.Font = Enum.Font.GothamBold
+	btn5.TextSize = 13
+	btn5.Text = "+5"
+	btn5.Parent = row
+
+	local function upd()
+		txt.Text = label .. ": " .. obj.Value
+	end
+	btn1.MouseButton1Click:Connect(function()
+		if statPointsVal.Value >= 1 then addStatEvent:FireServer(keyName, 1) end
+	end)
+	btn5.MouseButton1Click:Connect(function()
+		if statPointsVal.Value >= 5 then addStatEvent:FireServer(keyName, 5) end
+	end)
+	obj.Changed:Connect(upd)
+	upd()
+end
+
+makeStatRow(0, "Melee", meleeVal, "Melee")
+makeStatRow(1, "Defense", defenseVal, "Defense")
+makeStatRow(2, "Blox Fruit", fruitVal, "BloxFruit")
+
+local function updPts()
+	ptsLbl.Text = "Điểm khả dụng: " .. statPointsVal.Value
+	toggleStatsBtn.Text = statPointsVal.Value > 0 and ("Stats (+" .. statPointsVal.Value .. ")") or "Stats"
+end
+statPointsVal.Changed:Connect(updPts)
+updPts()
+
+toggleStatsBtn.MouseButton1Click:Connect(function()
+	panel.Visible = not panel.Visible
+end)
+]]
+	guiClient.Parent = playerGui
+end
+
+-- Dữ liệu & chỉ số người chơi
+local loadedPlayers = {}
+local activeFarmers = {}
+local POINTS_PER_LEVEL = 3
+local DEFAULT_DATA = {
+	Level = 1, Beli = 0, Exp = 0, Mastery = 1,
+	StatPoints = 0, Melee = 1, Defense = 1, BloxFruit = 1
+}
+local VALID_STATS = { Melee = true, Defense = true, BloxFruit = true }
+
+local function applyDefense(player, char)
+	local statsFolder = player:FindFirstChild("PlayerStats")
+	local def = statsFolder and statsFolder:FindFirstChild("Defense")
+	local hum = char and char:FindFirstChildOfClass("Humanoid")
+	if def and hum then
+		local newMax = 100 + def.Value * 10
+		local oldMax = hum.MaxHealth
+		hum.MaxHealth = newMax
+		hum.Health = (hum.Health >= oldMax or hum.Health <= 0) and newMax or math.min(newMax, hum.Health + 10)
+	end
+end
+
+local function savePlayer(player)
+	if not loadedPlayers[player.UserId] then return end
+	local ls = player:FindFirstChild("leaderstats")
+	local sf = player:FindFirstChild("PlayerStats")
+	if not ls or not sf then return end
+
+	pcall(function()
+		playerDataStore:SetAsync("User_" .. player.UserId, {
+			Level = ls.Level.Value,
+			Beli = ls.Beli.Value,
+			Exp = sf.Exp.Value,
+			Mastery = sf.Mastery.Value,
+			StatPoints = sf.StatPoints.Value,
+			Melee = sf.Melee.Value,
+			Defense = sf.Defense.Value,
+			BloxFruit = sf.BloxFruit.Value
+		})
+	end)
+end
+
+Players.PlayerAdded:Connect(function(player)
+	local ls = Instance.new("Folder")
+	ls.Name = "leaderstats"
+	ls.Parent = player
+
+	local level = Instance.new("IntValue")
+	level.Name = "Level"
+	level.Value = DEFAULT_DATA.Level
+	level.Parent = ls
+
+	local beli = Instance.new("IntValue")
+	beli.Name = "Beli"
+	beli.Value = DEFAULT_DATA.Beli
+	beli.Parent = ls
+
+	local sf = Instance.new("Folder")
+	sf.Name = "PlayerStats"
+	sf.Parent = player
+
+	local function makeInt(n, v)
+		local iv = Instance.new("IntValue")
+		iv.Name = n
+		iv.Value = v
+		iv.Parent = sf
+		return iv
+	end
+
+	local exp = makeInt("Exp", DEFAULT_DATA.Exp)
+	local mastery = makeInt("Mastery", DEFAULT_DATA.Mastery)
+	local statPoints = makeInt("StatPoints", DEFAULT_DATA.StatPoints)
+	local melee = makeInt("Melee", DEFAULT_DATA.Melee)
+	local defense = makeInt("Defense", DEFAULT_DATA.Defense)
+	local bloxFruit = makeInt("BloxFruit", DEFAULT_DATA.BloxFruit)
+
+	local ok, saved = pcall(function()
+		return playerDataStore:GetAsync("User_" .. player.UserId)
+	end)
+	if ok then
+		if typeof(saved) == "table" then
+			level.Value = saved.Level or DEFAULT_DATA.Level
+			beli.Value = saved.Beli or DEFAULT_DATA.Beli
+			exp.Value = saved.Exp or DEFAULT_DATA.Exp
+			mastery.Value = saved.Mastery or DEFAULT_DATA.Mastery
+			statPoints.Value = saved.StatPoints or DEFAULT_DATA.StatPoints
+			melee.Value = saved.Melee or DEFAULT_DATA.Melee
+			defense.Value = saved.Defense or DEFAULT_DATA.Defense
+			bloxFruit.Value = saved.BloxFruit or DEFAULT_DATA.BloxFruit
+		end
+		loadedPlayers[player.UserId] = true
+	end
+
+	local lastLvl = level.Value
+	level.Changed:Connect(function(newLvl)
+		if newLvl > lastLvl then
+			statPoints.Value += (newLvl - lastLvl) * POINTS_PER_LEVEL
+		end
+		lastLvl = newLvl
+	end)
+
+	defense.Changed:Connect(function()
+		if player.Character then applyDefense(player, player.Character) end
+	end)
+
+	player.CharacterAdded:Connect(function(char)
+		char:WaitForChild("Humanoid", 10)
+		task.wait(0.1)
+		applyDefense(player, char)
+		if player.Backpack and not player.Backpack:FindFirstChild("MagmaFruit") then
+			createMagmaFruitTool().Parent = player.Backpack
+		end
+	end)
+
+	if player.Character then
+		applyDefense(player, player.Character)
+	end
+	if player.Backpack and not player.Backpack:FindFirstChild("MagmaFruit") then
+		createMagmaFruitTool().Parent = player.Backpack
+	end
+
+	attachPlayerGui(player)
+end)
+
+Players.PlayerRemoving:Connect(function(player)
+	savePlayer(player)
+	loadedPlayers[player.UserId] = nil
+	activeFarmers[player.UserId] = nil
+end)
+
+game:BindToClose(function()
+	for _, p in ipairs(Players:GetPlayers()) do
+		task.spawn(savePlayer, p)
+	end
+	if RunService:IsStudio() then task.wait(2) end
+end)
+
+task.spawn(function()
+	while task.wait(60) do
+		for _, p in ipairs(Players:GetPlayers()) do
+			task.spawn(savePlayer, p)
+		end
+	end
+end)
+
+addStatEvent.OnServerEvent:Connect(function(player, statName, amount)
+	if not VALID_STATS[statName] then return end
+	amount = tonumber(amount) or 1
+	if amount < 1 or amount > 100 or math.floor(amount) ~= amount then return end
+	local sf = player:FindFirstChild("PlayerStats")
+	local pts = sf and sf:FindFirstChild("StatPoints")
+	local target = sf and sf:FindFirstChild(statName)
+	if pts and target and pts.Value >= amount then
+		pts.Value -= amount
+		target.Value += amount
+	end
+end)
+
+local function giveRewards(player, expGain, beliGain)
+	local ls = player:FindFirstChild("leaderstats")
+	local sf = player:FindFirstChild("PlayerStats")
+	if not ls or not sf then return end
+	ls.Beli.Value += beliGain
+	sf.Exp.Value += expGain
+	sf.Mastery.Value += math.max(1, math.floor(expGain / 2))
+	local req = ls.Level.Value * 100
+	while sf.Exp.Value >= req do
+		sf.Exp.Value -= req
+		ls.Level.Value += 1
+		req = ls.Level.Value * 100
+	end
+end
+
+local function tagHumanoid(hum, player)
+	local tag = hum:FindFirstChild("creator") or Instance.new("ObjectValue")
+	tag.Name = "creator"
+	tag.Value = player
+	tag.Parent = hum
+	Debris:AddItem(tag, 3)
+end
+
+local function getFruitMult(player)
+	local sf = player:FindFirstChild("PlayerStats")
+	local fv = sf and sf:FindFirstChild("BloxFruit")
+	return 1 + ((fv and fv.Value or 1) * 0.06)
+end
+
+local function getMeleeMult(player)
+	local sf = player:FindFirstChild("PlayerStats")
+	local mv = sf and sf:FindFirstChild("Melee")
+	return 1 + ((mv and mv.Value or 1) * 0.05)
+end
+
+local function createAoE(cframe, size, color, duration, baseDmg, player)
+	local char = player.Character
+	local box = Instance.new("Part")
+	box.Size = size
+	box.CFrame = cframe
+	box.Color = color
+	box.Material = Enum.Material.Neon
+	box.Anchored = true
+	box.CanCollide = false
+	box.Transparency = 0.35
+	box.Parent = workspace
+
+	local dmg = baseDmg * getFruitMult(player)
+	local hitMap = {}
+	box.Touched:Connect(function(hit)
+		local tc = hit.Parent
+		local hum = tc and tc:FindFirstChildOfClass("Humanoid")
+		if hum and tc ~= char and hum.Health > 0 and not hitMap[tc] then
+			hitMap[tc] = true
+			tagHumanoid(hum, player)
+			hum:TakeDamage(dmg)
+		end
+	end)
+	Debris:AddItem(box, duration)
+end
+
+skillEvent.OnServerEvent:Connect(function(player, skillName, targetPos)
+	if typeof(targetPos) ~= "Vector3" then return end
+	local char = player.Character
+	local root = char and char:FindFirstChild("HumanoidRootPart")
+	if not root then return end
+
+	if skillName == "MagmaFist" then
+		local fist = Instance.new("Part")
+		fist.Size = Vector3.new(5, 5, 8)
+		fist.Color = Color3.fromRGB(255, 70, 0)
+		fist.Material = Enum.Material.Neon
+		fist.CanCollide = false
+		fist.CFrame = CFrame.new(root.Position + root.CFrame.LookVector * 5, targetPos)
+		fist.Parent = workspace
+
+		local bv = Instance.new("BodyVelocity")
+		bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+		bv.Velocity = fist.CFrame.LookVector * 105
+		bv.Parent = fist
+
+		local done = false
+		fist.Touched:Connect(function(hit)
+			if done or hit:IsDescendantOf(char) then return end
+			local hum = hit.Parent and hit.Parent:FindFirstChildOfClass("Humanoid")
+			if hum and hum.Health > 0 then
+				done = true
+				tagHumanoid(hum, player)
+				hum:TakeDamage(35 * getFruitMult(player))
+				fist:Destroy()
+			end
+		end)
+		Debris:AddItem(fist, 3)
+
+	elseif skillName == "MagmaFloor" then
+		createAoE(CFrame.new(targetPos + Vector3.new(0, 0.5, 0)), Vector3.new(18, 1, 18), Color3.fromRGB(210, 35, 0), 3.5, 45, player)
+
+	elseif skillName == "MeteorShower" then
+		for _ = 1, 5 do
+			task.spawn(function()
+				local meteor = Instance.new("Part")
+				meteor.Shape = Enum.PartType.Ball
+				meteor.Size = Vector3.new(6, 6, 6)
+				meteor.Color = Color3.fromRGB(255, 110, 0)
+				meteor.Material = Enum.Material.Neon
+				meteor.CanCollide = false
+				meteor.Position = targetPos + Vector3.new(math.random(-12, 12), 38, math.random(-12, 12))
+				meteor.Parent = workspace
+
+				local bv = Instance.new("BodyVelocity")
+				bv.MaxForce = Vector3.new(math.huge, math.huge, math.huge)
+				bv.Velocity = Vector3.new(0, -85, 0)
+				bv.Parent = meteor
+
+				local exploded = false
+				meteor.Touched:Connect(function(hit)
+					if exploded or hit:IsDescendantOf(char) then return end
+					exploded = true
+					createAoE(CFrame.new(meteor.Position), Vector3.new(12, 12, 12), Color3.fromRGB(255, 80, 0), 0.6, 28, player)
+					meteor:Destroy()
+				end)
+				Debris:AddItem(meteor, 3)
+			end)
+			task.wait(0.2)
+		end
+	end
+end)
+
+local function getNearestEnemy(root)
+	local best, bestDist = nil, math.huge
+	for _, enemy in ipairs(enemiesFolder:GetChildren()) do
+		local hum = enemy:FindFirstChildOfClass("Humanoid")
+		local eroot = enemy:FindFirstChild("HumanoidRootPart")
+		if hum and eroot and hum.Health > 0 then
+			local d = (root.Position - eroot.Position).Magnitude
+			if d < bestDist then
+				bestDist = d
+				best = enemy
+			end
+		end
+	end
+	return best
+end
+
+local function startAutoFarm(player)
+	task.spawn(function()
+		while activeFarmers[player.UserId] do
+			local char = player.Character
+			local root = char and char:FindFirstChild("HumanoidRootPart")
+			local hum = char and char:FindFirstChildOfClass("Humanoid")
+			if root and hum and hum.Health > 0 then
+				local target = getNearestEnemy(root)
+				if target then
+					local eroot = target:FindFirstChild("HumanoidRootPart")
+					local ehum = target:FindFirstChildOfClass("Humanoid")
+					if eroot and ehum and ehum.Health > 0 then
+						root.CFrame = eroot.CFrame * CFrame.new(0, 5, 0) * CFrame.Angles(math.rad(-90), 0, 0)
+						root.AssemblyLinearVelocity = Vector3.zero
+						tagHumanoid(ehum, player)
+						ehum:TakeDamage(20 * getMeleeMult(player))
+					end
+				end
+			end
+			task.wait(0.4)
+		end
+	end)
+end
+
+toggleFarmEvent.OnServerEvent:Connect(function(player, state)
+	if typeof(state) ~= "boolean" then return end
+	activeFarmers[player.UserId] = state
+	if state then startAutoFarm(player) end
+end)
+
+local function setupEnemy(enem
